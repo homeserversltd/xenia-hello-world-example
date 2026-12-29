@@ -2,6 +2,10 @@ when:
   event: push
   branch: main
 
+# To offload builds to a paired HomeSI build helper, uncomment:
+# labels:
+#   household: homesi
+
 steps:
   - name: build-and-release
     image: bash
@@ -20,6 +24,10 @@ steps:
         export GIT_CONFIG_VALUE_0='!f() { if [ "$1" = get ]; then printf "username=x-token\npassword=%s\n" "$FORGEJO_TOKEN"; fi; }; f'
         if [ "$(uname -m)" != x86_64 ]; then
           printf '%s\n' 'This pipeline needs an x86_64 runner' >&2
+          exit 1
+        fi
+        if ! command -v cc >/dev/null 2>&1; then
+          printf '%s\n' 'This pipeline needs a C compiler (cc) on the runner' >&2
           exit 1
         fi
         if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
@@ -114,6 +122,7 @@ steps:
         import urllib.request
 
         manifest = json.loads(pathlib.Path('.release/cartridge.json').read_text())
+        repo = os.environ.get('CI_REPO') or manifest['source']['release_repo']
         door = os.environ.get('XENIA_DOOR', 'http://127.0.0.1:3014').rstrip('/')
         url = door + '/api/v1/xenia/status/' + urllib.parse.quote(manifest['id'], safe='')
         try:
@@ -124,7 +133,7 @@ steps:
         except (urllib.error.URLError, TimeoutError) as error:
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
             if isinstance(reason, (TimeoutError, socket.timeout)) or getattr(reason, 'errno', None) == errno.ECONNREFUSED:
-                print('No HomeServer door here; nothing to add')
+                print(f'Your tab release is ready. On your HomeServer press +, choose Make one, and add {repo}.')
                 raise SystemExit(0)
             raise
         if 'entry' in status:
@@ -132,7 +141,6 @@ steps:
             raise SystemExit(0)
         if status.get('runtime', {}).get('state') != 'entry-absent':
             raise SystemExit('Status did not identify an absent tab')
-        repo = os.environ.get('CI_REPO') or manifest['source']['release_repo']
         print(f'Your tab is ready to add. On your HomeServer press +, choose Make one, and add {repo}.')
         PY
 
