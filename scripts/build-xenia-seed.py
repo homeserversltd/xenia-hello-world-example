@@ -147,7 +147,7 @@ def build(repo, out_dir, source_sha, vendor_dest):
         (template / '.cargo').mkdir(parents=True)
         (template / 'static').mkdir()
         for name, content in (('Cargo.toml.in', cargo_in), ('Cargo.lock.in', lock_in),
-                              ('static/pack.css', css)):
+                              ('static/pack.css', css), ('.gitignore', '/target/\n/.release/\n')):
             (template / name).write_text(content, encoding='utf-8')
         for name in ('build.rs', 'cartridge.json'):
             shutil.copyfile(repo / name, template / name)
