@@ -133,7 +133,7 @@ steps:
         except (urllib.error.URLError, TimeoutError) as error:
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
             if isinstance(reason, (TimeoutError, socket.timeout)) or getattr(reason, 'errno', None) == errno.ECONNREFUSED:
-                print(f'Your tab release is ready. On your HomeServer press +, choose Make one, and add {repo}.')
+                print(f'Your tab release is ready. On your HomeServer, enter Admin Mode, press +, and choose "Add a tab". Under "Install a custom tab", paste https://git.home.arpa/{repo} into "Git repository link", then select "Install tab".')
                 raise SystemExit(0)
             raise
         if 'entry' in status:
@@ -141,7 +141,7 @@ steps:
             raise SystemExit(0)
         if status.get('runtime', {}).get('state') != 'entry-absent':
             raise SystemExit('Status did not identify an absent tab')
-        print(f'Your tab is ready to add. On your HomeServer press +, choose Make one, and add {repo}.')
+        print(f'Your tab is ready to add. On your HomeServer, enter Admin Mode, press +, and choose "Add a tab". Under "Install a custom tab", paste https://git.home.arpa/{repo} into "Git repository link", then select "Install tab".')
         PY
 
   - name: github-latest
