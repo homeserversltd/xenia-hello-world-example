@@ -43,6 +43,7 @@ steps:
         import os
         import pathlib
         import re
+        import subprocess
         import urllib.parse
         import urllib.request
 
@@ -87,18 +88,25 @@ steps:
                 raise
             existing = None
         expected = {binary_name, binary_name + '.sha256', 'cartridge.json', 'release.flag'}
+        seed_names = ('xenia-seed.tar.gz', 'xenia-seed.tar.gz.sha256') if (
+            owner.casefold() == 'homeserversltd' and repo == 'cartridge-test') else ()
+        expected.update(seed_names)
         if existing is not None:
             if (existing.get('draft') or existing.get('target_commitish') != sha or
                     {item.get('name') for item in existing.get('assets', [])} != expected):
                 raise SystemExit('A Release for this commit exists but is incomplete; inspect it in Forgejo')
             print('Release already published:', sha)
             raise SystemExit(0)
-        release = request('POST', api, encoded({'tag_name': 'sha-' + sha, 'name': repo + ' ' + sha[:8],
-                          'target_commitish': sha, 'draft': True, 'prerelease': False}),
-                          'application/json')
+        if seed_names:
+            subprocess.run(['python3', 'scripts/build-xenia-seed.py', '--out-dir', '.release',
+                            '--source-sha', sha], check=True)
         assets = {binary_name: binary,
                   binary_name + '.sha256': (digest + '  ' + binary_name + '\n').encode(),
                   'cartridge.json': encoded(manifest), 'release.flag': encoded(flag)}
+        assets.update((name, pathlib.Path('.release', name).read_bytes()) for name in seed_names)
+        release = request('POST', api, encoded({'tag_name': 'sha-' + sha, 'name': repo + ' ' + sha[:8],
+                          'target_commitish': sha, 'draft': True, 'prerelease': False}),
+                          'application/json')
         release_url = api + '/' + str(release['id'])
         for name, data in assets.items():
             request('POST', release_url + '/assets?' + urllib.parse.urlencode({'name': name}),
@@ -254,7 +262,7 @@ steps:
                 raise RuntimeError('Source release is not published for this SHA')
             source = call('GET', forge + '/releases/' + str(release['id']) + '/assets', forge_token)
             assets = {item['name']: item for item in source}
-            if len(source) != len(names) or set(assets) != set(names):
+            if not set(names).issubset(set(assets)):
                 raise RuntimeError('Source release asset set differs')
             data = {name: call('GET', assets[name]['browser_download_url'], forge_token, binary=True)
                     for name in names}
