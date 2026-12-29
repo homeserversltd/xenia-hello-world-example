@@ -8,7 +8,7 @@ when:
 
 steps:
   - name: build-and-release
-    image: bash
+    image: python:3.13-bookworm
     environment:
       FORGEJO_TOKEN:
         from_secret: FORGEJO_TOKEN
@@ -116,7 +116,7 @@ steps:
         PY
 
   - name: ready-to-add
-    image: bash
+    image: python:3.13-bookworm
     commands:
       - |
         python3 - <<'PY'
@@ -153,7 +153,7 @@ steps:
         PY
 
   - name: github-latest
-    image: bash
+    image: python:3.13-bookworm
     when:
       - repo: HOMESERVERSLTD/cartridge-test
     environment:
