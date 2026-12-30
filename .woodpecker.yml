@@ -8,16 +8,13 @@ when:
 
 steps:
   - name: build-and-release
-    image: python:3.13-bookworm
+    image: rust:1-bookworm
     environment:
       FORGEJO_TOKEN:
         from_secret: FORGEJO_TOKEN
     commands:
       - |
         set -eu
-        export RUSTUP_HOME="$PWD/.cache/rustup"
-        export CARGO_HOME="$PWD/.cache/cargo"
-        export PATH="$CARGO_HOME/bin:$PATH"
         export CARGO_NET_GIT_FETCH_WITH_CLI=true
         export GIT_CONFIG_COUNT=1
         export GIT_CONFIG_KEY_0=credential.https://git.home.arpa.helper
@@ -29,11 +26,6 @@ steps:
         if ! command -v cc >/dev/null 2>&1; then
           printf '%s\n' 'This pipeline needs a C compiler (cc) on the runner' >&2
           exit 1
-        fi
-        if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-          mkdir -p .cache
-          curl --fail --silent --show-error --location https://sh.rustup.rs -o .cache/rustup-init.sh
-          sh .cache/rustup-init.sh -y --no-modify-path --profile minimal
         fi
         CARTRIDGE_SOURCE_SHA="$CI_COMMIT_SHA" cargo build --release --locked
         python3 - <<'PY'
@@ -116,7 +108,7 @@ steps:
         PY
 
   - name: ready-to-add
-    image: python:3.13-bookworm
+    image: rust:1-bookworm
     commands:
       - |
         python3 - <<'PY'
@@ -153,7 +145,7 @@ steps:
         PY
 
   - name: github-latest
-    image: python:3.13-bookworm
+    image: rust:1-bookworm
     when:
       - repo: HOMESERVERSLTD/cartridge-test
     environment:
