@@ -12,13 +12,16 @@ steps:
     environment:
       FORGEJO_TOKEN:
         from_secret: FORGEJO_TOKEN
+      CI_FORGE_ORIGIN:
+        from_secret: CI_FORGE_ORIGIN
     commands:
       - |
         set -eu
+        : "$${CI_FORGE_ORIGIN:?CI_FORGE_ORIGIN is required}"
         export CARGO_NET_GIT_FETCH_WITH_CLI=true
         export GIT_CONFIG_COUNT=1
-        export GIT_CONFIG_KEY_0=credential.https://git.home.arpa.helper
-        export GIT_CONFIG_VALUE_0='!f() { if [ "$1" = get ]; then printf "username=x-token\npassword=%s\n" "$FORGEJO_TOKEN"; fi; }; f'
+        export GIT_CONFIG_KEY_0="credential.$${CI_FORGE_ORIGIN%/}.helper"
+        export GIT_CONFIG_VALUE_0='!f() { if [ "$${1}" = get ]; then printf "username=x-token\npassword=%s\n" "$${FORGEJO_TOKEN}"; fi; }; f'
         if [ "$(uname -m)" != x86_64 ]; then
           printf '%s\n' 'This pipeline needs an x86_64 runner' >&2
           exit 1
@@ -43,9 +46,13 @@ steps:
         repo = os.environ['CI_REPO_NAME']
         sha = os.environ['CI_COMMIT_SHA']
         token = os.environ['FORGEJO_TOKEN']
+        forge_origin = os.environ['CI_FORGE_ORIGIN'].rstrip('/')
+        forge_parsed = urllib.parse.urlsplit(forge_origin)
+        if forge_parsed.scheme != 'https' or not forge_parsed.netloc:
+            raise SystemExit('CI_FORGE_ORIGIN must be an HTTPS origin')
         if not repo.startswith('cartridge-') or not re.fullmatch('[0-9a-f]{40}', sha):
             raise SystemExit('Expected a cartridge repository and a full source SHA')
-        api = 'https://git.home.arpa/api/v1/repos/' + '/'.join(
+        api = forge_origin + '/api/v1/repos/' + '/'.join(
             urllib.parse.quote(part, safe='') for part in (owner, repo)) + '/releases'
         binary_name = repo + '-x86_64'
         binary = pathlib.Path('target/release', repo).read_bytes()
@@ -64,7 +71,7 @@ steps:
         class SameForge(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 target = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
-                if target.scheme != 'https' or target.netloc != 'git.home.arpa':
+                if target.scheme != 'https' or target.netloc != forge_parsed.netloc:
                     raise RuntimeError('Release redirect left your Forgejo')
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
         def request(method, url, data, content_type):
@@ -153,9 +160,12 @@ steps:
         from_secret: FORGEJO_TOKEN
       GITHUB_TOKEN:
         from_secret: github_token
+      CI_FORGE_ORIGIN:
+        from_secret: CI_FORGE_ORIGIN
     commands:
       - |
         set -eu
+        : "$${CI_FORGE_ORIGIN:?CI_FORGE_ORIGIN is required}"
         python3 - <<'PY'
         import hashlib
         import json
@@ -170,9 +180,14 @@ steps:
         sha = os.environ['CI_COMMIT_SHA']
         forge_token = os.environ['FORGEJO_TOKEN']
         github_token = os.environ['GITHUB_TOKEN']
+        forge_origin = os.environ['CI_FORGE_ORIGIN'].rstrip('/')
+        forge_parsed = urllib.parse.urlsplit(forge_origin)
+        if forge_parsed.scheme != 'https' or not forge_parsed.hostname:
+            raise SystemExit('CI_FORGE_ORIGIN must be an HTTPS origin')
+        forge_host = forge_parsed.hostname
         if not re.fullmatch('[0-9a-f]{40}', sha) or not forge_token or not github_token:
             raise SystemExit('Missing token or invalid source SHA')
-        forge = 'https://git.home.arpa/api/v1/repos/HOMESERVERSLTD/cartridge-test'
+        forge = forge_origin + '/api/v1/repos/HOMESERVERSLTD/cartridge-test'
         github = 'https://api.github.com/repos/homeserversltd/xenia-hello-world-example'
         uploads = 'https://uploads.github.com/repos/homeserversltd/xenia-hello-world-example'
         names = ('cartridge-test-x86_64', 'cartridge-test-x86_64.sha256',
@@ -183,7 +198,7 @@ steps:
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 old = urllib.parse.urlsplit(req.full_url)
                 target = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
-                allowed = {'git.home.arpa', 'github.com', 'release-assets.githubusercontent.com',
+                allowed = {forge_host, 'github.com', 'release-assets.githubusercontent.com',
                            'objects.githubusercontent.com'}
                 if (target.scheme != 'https' or target.hostname not in allowed or
                         target.username or target.password or target.port not in (None, 443)):
@@ -196,14 +211,14 @@ steps:
         opener = urllib.request.build_opener(SafeRedirect())
         def call(method, url, token, payload=None, binary=False, missing=False):
             target = urllib.parse.urlsplit(url)
-            allowed = ({'git.home.arpa'} if token is forge_token else
+            allowed = ({forge_host} if token is forge_token else
                        {'api.github.com', 'uploads.github.com', 'github.com'})
             if (target.scheme != 'https' or target.hostname not in allowed or
                     target.username or target.password or target.port not in (None, 443)):
                 raise RuntimeError('Unexpected request host')
             headers = {'User-Agent': 'cartridge-test-release',
                        'Accept': 'application/octet-stream' if binary else 'application/json',
-                       'Authorization': ('token ' if target.hostname == 'git.home.arpa' else 'Bearer ') + token}
+                       'Authorization': ('token ' if target.hostname == forge_host else 'Bearer ') + token}
             data = payload
             if isinstance(payload, dict):
                 data = json.dumps(payload).encode()
@@ -284,12 +299,12 @@ steps:
             env.pop('FORGEJO_TOKEN', None)
             env.pop('GITHUB_TOKEN', None)
             env.update({'GIT_CONFIG_COUNT': '1',
-                        'GIT_CONFIG_KEY_0': 'http.https://git.home.arpa/.extraheader',
+                        'GIT_CONFIG_KEY_0': 'http.' + forge_origin + '/.extraheader',
                         'GIT_CONFIG_VALUE_0': 'Authorization: token ' + forge_token,
                         'GIT_TERMINAL_PROMPT': '0'})
             result = subprocess.run(['git', 'push', '--force-with-lease=refs/tags/latest:' + old_tag,
                                      '--no-follow-tags',
-                                     'https://git.home.arpa/HOMESERVERSLTD/cartridge-test.git',
+                                     forge_origin + '/HOMESERVERSLTD/cartridge-test.git',
                                      sha + ':refs/tags/latest'], env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
             if result.returncode:
