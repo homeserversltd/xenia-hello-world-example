@@ -176,7 +176,8 @@ steps:
         github = 'https://api.github.com/repos/homeserversltd/xenia-hello-world-example'
         uploads = 'https://uploads.github.com/repos/homeserversltd/xenia-hello-world-example'
         names = ('cartridge-test-x86_64', 'cartridge-test-x86_64.sha256',
-                 'cartridge.json', 'release.flag')
+                 'cartridge.json', 'release.flag', 'xenia-seed.tar.gz',
+                 'xenia-seed.tar.gz.sha256')
 
         class SafeRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -264,6 +265,9 @@ steps:
             flag = json.loads(data['release.flag'])
             if flag.get('source_sha') != sha or flag.get('sha256') != digest:
                 raise RuntimeError('Source release flag differs')
+            seed_digest = hashlib.sha256(data['xenia-seed.tar.gz']).hexdigest()
+            if data['xenia-seed.tar.gz.sha256'] != (seed_digest + '  xenia-seed.tar.gz\n').encode():
+                raise RuntimeError('Source xenia-seed.tar.gz digest differs')
             if main_sha() != sha:
                 print('Skipped: superseded build')
                 return

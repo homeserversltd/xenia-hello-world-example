@@ -27,14 +27,102 @@ steps:
           printf '%s\n' 'Missing cargo or rustc: use the Debian 13 system toolchain on the local runner' >&2
           exit 1
         fi
-        if [ ! -d /usr/share/homeserver/xenia-seed/vendor ]; then
-          printf '%s\n' 'Missing /usr/share/homeserver/xenia-seed/vendor on the local runner' >&2
+        seed_root=/usr/share/homeserver/xenia-seed
+        if [ ! -d "$seed_root/vendor" ]; then
+          printf 'Missing %s/vendor on the local runner. Run Update on HomeSI and HomeServer.\n' "$seed_root" >&2
           exit 1
         fi
+        for file in manifest.json vendor/src/explain.rs vendor/style/explain-words.json; do
+          if [ ! -r "$seed_root/$file" ] || [ ! -f "$seed_root/$file" ]; then
+            printf 'Missing or unreadable %s/%s on the local runner. Run Update on HomeSI and HomeServer.\n' "$seed_root" "$file" >&2
+            exit 1
+          fi
+        done
         export CARGO_NET_OFFLINE=true
         (
           unset FORGEJO_TOKEN
-          CARTRIDGE_SOURCE_SHA="$CI_COMMIT_SHA" cargo build --release --frozen
+          mode=$(python3 - "$seed_root" <<'PY'
+        import json
+        import pathlib
+        import re
+        import sys
+        import tomllib
+
+        def sync(seed):
+            rev_pattern = r'[0-9a-f]{40}'
+            runner_rev = json.loads((seed / 'manifest.json').read_text())['xenia_kit_rev']
+            manifest, config, lock = map(pathlib.Path, ('Cargo.toml', '.cargo/config.toml', 'Cargo.lock'))
+            manifest_text, config_text, lock_text = (path.read_text() for path in (manifest, config, lock))
+            cargo = tomllib.loads(manifest_text)
+            kit = cargo['dependencies']['xenia-kit']
+            tab_rev, git_url = kit['rev'], kit['git']
+            if not all(isinstance(rev, str) and re.fullmatch(rev_pattern, rev) for rev in (tab_rev, runner_rev)):
+                raise ValueError('expected full xenia-kit revisions in Cargo.toml and the local seed manifest')
+
+            source_prefix = f'git+{git_url}?rev='
+            new_source = source_prefix + runner_rev
+            config_data = tomllib.loads(config_text)
+            sources = config_data['source']
+            (config_key,) = (key for key in sources if key.startswith(source_prefix))
+            git_source = sources[config_key]
+            config_rev = git_source['rev']
+            if (git_source['git'] != git_url or not re.fullmatch(rev_pattern, config_rev) or
+                    not re.fullmatch(re.escape(source_prefix) + rev_pattern, config_key) or
+                    pathlib.Path(sources[git_source['replace-with']]['directory']) != seed / 'vendor'):
+                raise ValueError('the xenia-kit source in .cargo/config.toml does not select the local seed vendor')
+
+            # A directory replacement needs a locked Git identity before Cargo can resolve it offline.
+            lock_source = re.compile(re.escape(source_prefix) + rev_pattern + '#' + rev_pattern)
+            lock_sources = set(lock_source.findall(lock_text))
+            if not lock_sources:
+                raise ValueError('Cargo.lock has no pinned xenia-kit source')
+            if tab_rev == config_rev == runner_rev and config_key == new_source and lock_sources == {new_source + '#' + runner_rev}:
+                return 'frozen'
+
+            print(f'Seed revision mismatch: tab expects {tab_rev}, runner has {runner_rev}; '
+                  'syncing offline lockfile to runner\'s local vendor...', file=sys.stderr)
+            if tab_rev != runner_rev:
+                manifest_text = re.sub(
+                    r'(?m)^([ \t]*xenia-kit[ \t]*=[ \t]*\{[^\n}]*?\brev[ \t]*=[ \t]*)[\'\"]'
+                    + tab_rev + r'[\'\"]', lambda m: m[1] + json.dumps(runner_rev), manifest_text)
+                kit['rev'] = runner_rev
+                if tomllib.loads(manifest_text) != cargo:
+                    raise ValueError('could not safely update the xenia-kit pin in Cargo.toml')
+
+            if config_key != new_source or config_rev != runner_rev:
+                header = r'(?m)^([ \t]*\[source\.)[\'\"]' + re.escape(config_key) + r'[\'\"](\][^\n]*\n)([^\[]*)'
+
+                def rebase_source(match):
+                    body = re.sub(r'(?m)^([ \t]*rev[ \t]*=[ \t]*)[\'\"]' + config_rev + r'[\'\"]',
+                                  lambda m: m[1] + json.dumps(runner_rev), match[3])
+                    return match[1] + json.dumps(new_source) + match[2] + body
+
+                config_text = re.sub(header, rebase_source, config_text)
+                sources[new_source] = sources.pop(config_key)
+                git_source['rev'] = runner_rev
+                if tomllib.loads(config_text) != config_data:
+                    raise ValueError('could not safely update the xenia-kit source in .cargo/config.toml')
+
+            lock_text = lock_source.sub(lambda _: new_source + '#' + runner_rev, lock_text)
+            for path, text in ((manifest, manifest_text), (config, config_text), (lock, lock_text)):
+                path.write_text(text)
+            return 'offline'
+
+        try:
+            print(sync(pathlib.Path(sys.argv[1])))
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise SystemExit(f'Could not align this tab with the runner seed: {error}. '
+                             'Run Update on HomeSI and HomeServer and ask Hermes to update the tab.') from None
+        PY
+          )
+          if [ "$mode" = frozen ]; then
+            CARTRIDGE_SOURCE_SHA="$CI_COMMIT_SHA" cargo build --release --frozen
+          elif CARTRIDGE_SOURCE_SHA="$CI_COMMIT_SHA" cargo build --release --offline; then
+            :
+          else
+            printf '%s\n' 'The tab did not build after syncing to the runner seed. Run Update on both HomeSI and HomeServer, then ask Hermes to update the tab.' >&2
+            exit 1
+          fi
         )
         python3 - <<'PY'
         import datetime
