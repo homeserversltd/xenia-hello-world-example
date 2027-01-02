@@ -9,6 +9,10 @@
     "release_repo": "<your-account>/cartridge-test",
     "ref": "main"
   },
+  "style": {
+    "mode": "extend",
+    "sheet": "static/pack.css"
+  },
   "transport": {
     "declared": null
   },

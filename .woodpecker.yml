@@ -7,8 +7,8 @@ when:
 #   household: homesi
 
 steps:
-  - name: build-and-release
-    image: rust:1-bookworm
+  - name: build-cartridge-test
+    image: git.home.arpa/homeserversltd/rust-house:house
     environment:
       FORGEJO_TOKEN:
         from_secret: FORGEJO_TOKEN
@@ -30,7 +30,18 @@ steps:
           printf '%s\n' 'This pipeline needs a C compiler (cc) on the runner' >&2
           exit 1
         fi
-        CARTRIDGE_SOURCE_SHA="$CI_COMMIT_SHA" cargo build --release --locked
+        CARTRIDGE_SOURCE_SHA="$${CI_COMMIT_SHA}" cargo build --release --locked
+        python3 scripts/build-xenia-seed.py --out-dir .release --source-sha "$${CI_COMMIT_SHA}"
+
+  - name: release-publish-cartridge-test
+    image: git.home.arpa/homeserversltd/ci-house:house
+    environment:
+      FORGEJO_TOKEN:
+        from_secret: FORGEJO_TOKEN
+      CI_FORGE_ORIGIN:
+        from_secret: CI_FORGE_ORIGIN
+    commands:
+      - |
         python3 - <<'PY'
         import datetime
         import hashlib
@@ -38,22 +49,37 @@ steps:
         import os
         import pathlib
         import re
-        import subprocess
         import urllib.parse
-        import urllib.request
+
+        from ci_house import release_flag_core as flag_core
+        from ci_house import release_publish as forge_release
 
         owner = os.environ['CI_REPO_OWNER']
         repo = os.environ['CI_REPO_NAME']
         sha = os.environ['CI_COMMIT_SHA']
         token = os.environ['FORGEJO_TOKEN']
         forge_origin = os.environ['CI_FORGE_ORIGIN'].rstrip('/')
-        forge_parsed = urllib.parse.urlsplit(forge_origin)
-        if forge_parsed.scheme != 'https' or not forge_parsed.netloc:
-            raise SystemExit('CI_FORGE_ORIGIN must be an HTTPS origin')
-        if not repo.startswith('cartridge-') or not re.fullmatch('[0-9a-f]{40}', sha):
-            raise SystemExit('Expected a cartridge repository and a full source SHA')
-        api = forge_origin + '/api/v1/repos/' + '/'.join(
-            urllib.parse.quote(part, safe='') for part in (owner, repo)) + '/releases'
+        origin = urllib.parse.urlsplit(forge_origin)
+        if (origin.scheme != 'https' or not origin.hostname or
+                origin.username is not None or origin.password is not None or
+                origin.port not in (None, 443) or origin.path or origin.query or origin.fragment):
+            raise SystemExit('CI_FORGE_ORIGIN must be an HTTPS origin without credentials')
+        if (owner.casefold() != 'homeserversltd' or repo != 'cartridge-test' or
+                not token or not re.fullmatch('[0-9a-f]{40}', sha)):
+            raise SystemExit('Expected cartridge-test, a Forgejo token and a full source SHA')
+        api_root = forge_origin + '/api/v1'
+        repo_api = api_root + '/repos/' + owner + '/' + repo
+        api = repo_api + '/releases'
+
+        def request(method, url, data=None, content_type='application/json', *, allowed=(200,)):
+            status, raw = forge_release.request_bytes(method, url, token, data, content_type, timeout=30)
+            if status not in allowed:
+                raise SystemExit(f'Forgejo {method} failed with HTTP {status}')
+            return status, raw
+
+        def encoded(value):
+            return (json.dumps(value, indent=2) + '\n').encode()
+
         binary_name = repo + '-x86_64'
         binary = pathlib.Path('target/release', repo).read_bytes()
         digest = hashlib.sha256(binary).hexdigest()
@@ -64,95 +90,75 @@ steps:
                 'source_sha': sha, 'sha256': digest,
                 'flagged_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 'pipeline_url': os.environ['CI_PIPELINE_URL']}
-        def encoded(value):
-            return (json.dumps(value, indent=2) + '\n').encode()
-        pathlib.Path('.release').mkdir(exist_ok=True)
-        pathlib.Path('.release/cartridge.json').write_bytes(encoded(manifest))
-        class SameForge(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                target = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
-                if target.scheme != 'https' or target.netloc != forge_parsed.netloc:
-                    raise RuntimeError('Release redirect left your Forgejo')
-                return super().redirect_request(req, fp, code, msg, headers, newurl)
-        def request(method, url, data, content_type):
-            headers = {'Authorization': 'token ' + token, 'Content-Type': content_type,
-                       'Accept': 'application/json'}
-            req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            with urllib.request.build_opener(SameForge()).open(req, timeout=180) as response:
-                return json.loads(response.read())
-        try:
-            existing = request('GET', api + '/tags/' + urllib.parse.quote('sha-' + sha, safe=''), None, 'application/json')
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-            existing = None
-        expected = {binary_name, binary_name + '.sha256', 'cartridge.json', 'release.flag'}
-        seed_names = ('xenia-seed.tar.gz', 'xenia-seed.tar.gz.sha256') if (
-            owner.casefold() == 'homeserversltd' and repo == 'cartridge-test') else ()
-        expected.update(seed_names)
-        if existing is not None:
-            if (existing.get('draft') or existing.get('target_commitish') != sha or
-                    {item.get('name') for item in existing.get('assets', [])} != expected):
-                raise SystemExit('A Release for this commit exists but is incomplete; inspect it in Forgejo')
-            print('Release already published:', sha)
-            raise SystemExit(0)
-        if seed_names:
-            subprocess.run(['python3', 'scripts/build-xenia-seed.py', '--out-dir', '.release',
-                            '--source-sha', sha], check=True)
+        seat_path = urllib.parse.urlsplit(flag_core.RELEASE_FLAG_SEAT_URL).path
+        _, seat_raw = request('GET', forge_origin + seat_path)
+        seat = flag_core.parse_seat_bytes(seat_raw)
+        flag_core.validate_flag_against_seat(flag, seat)
+
+        seed_name = 'xenia-seed.tar.gz'
+        seed = pathlib.Path('.release', seed_name).read_bytes()
+        seed_sidecar = pathlib.Path('.release', seed_name + '.sha256').read_bytes()
+        if seed_sidecar != (hashlib.sha256(seed).hexdigest() + '  ' + seed_name + '\n').encode():
+            raise SystemExit('Xenia seed digest differs')
         assets = {binary_name: binary,
                   binary_name + '.sha256': (digest + '  ' + binary_name + '\n').encode(),
-                  'cartridge.json': encoded(manifest), 'release.flag': encoded(flag)}
-        assets.update((name, pathlib.Path('.release', name).read_bytes()) for name in seed_names)
-        release = request('POST', api, encoded({'tag_name': 'sha-' + sha, 'name': repo + ' ' + sha[:8],
-                          'target_commitish': sha, 'draft': True, 'prerelease': False}),
-                          'application/json')
-        release_url = api + '/' + str(release['id'])
-        for name, data in assets.items():
-            request('POST', release_url + '/assets?' + urllib.parse.urlencode({'name': name}),
-                    data, 'application/octet-stream')
-        request('PATCH', release_url, encoded({'draft': False}), 'application/json')
+                  'cartridge.json': encoded(manifest), seed_name: seed,
+                  seed_name + '.sha256': seed_sidecar, 'release.flag': encoded(flag)}
+
+        tag = 'sha-' + sha
+        lookup = api + '/tags/' + tag
+        status, raw = request('GET', lookup, allowed=(200, 404))
+        if status == 404:
+            _, raw = request('POST', api, encoded({'tag_name': tag, 'name': repo + ' ' + sha[:8],
+                               'target_commitish': sha, 'draft': True, 'prerelease': False}), allowed=(201,))
+            release = json.loads(raw)
+            if type(release.get('id')) is not int or release['id'] <= 0:
+                raise SystemExit('Created Release has no positive numeric id')
+            release_url = api + '/' + str(release['id'])
+            for name, data in assets.items():
+                request('POST', release_url + '/assets?' + urllib.parse.urlencode({'name': name}),
+                        data, 'application/octet-stream', allowed=(201,))
+            request('PATCH', release_url, encoded({'draft': False}))
+            _, raw = request('GET', lookup)
+
+        release = json.loads(raw)
+        entries = release.get('assets', [])
+        if (release.get('draft') is not False or release.get('tag_name') != tag or
+                release.get('target_commitish') != sha or len(entries) != len(assets) or
+                {item.get('name') for item in entries} != set(assets)):
+            raise SystemExit('A Release for this commit exists but is incomplete; inspect it in Forgejo')
+        forge_release.verify_tag_commit(api_root, owner, repo, tag, sha, token)
+        for item in entries:
+            name = item['name']
+            url = item['browser_download_url']
+            download = urllib.parse.urlsplit(url)
+            if download.scheme != 'https' or download.netloc != origin.netloc:
+                raise SystemExit('Release asset download left the configured Forgejo origin')
+            _, actual = request('GET', url)
+            if name == 'release.flag' and status == 200:
+                flag_core.verify_semantic_existing_flag(actual, seat, flag_core.flag_identity(flag))
+            elif actual != assets[name]:
+                raise SystemExit(f'Release asset readback differs: {name}')
+
+        # This repository is unpooled. In-progress drafts are not published Releases.
+        releases = forge_release.list_releases(api_root, owner, repo, token)
+        kept, expired = forge_release.plan_releases(
+            [row for row in releases if row.get('draft') is not True], frozenset(), 3)
+        for row in expired:
+            expired_tag = row['tag_name']
+            expired_sha = expired_tag.removeprefix('sha-')
+            if row.get('target_commitish') != expired_sha:
+                raise SystemExit('Retention candidate target does not match its SHA tag')
+            forge_release.verify_tag_commit(api_root, owner, repo, expired_tag, expired_sha, token)
+            request('DELETE', api + '/' + str(row['id']), allowed=(204,))
+            request('DELETE', repo_api + '/tags/' + expired_tag, allowed=(204, 404))
+            request('GET', repo_api + '/git/refs/tags/' + expired_tag, allowed=(404,))
+        print(f'Retention: kept {len(kept)} SHA Releases, deleted {len(expired)}')
         print('Release ready:', sha)
         PY
 
-  - name: ready-to-add
-    image: rust:1-bookworm
-    commands:
-      - |
-        python3 - <<'PY'
-        import errno
-        import json
-        import os
-        import pathlib
-        import socket
-        import urllib.error
-        import urllib.parse
-        import urllib.request
-
-        manifest = json.loads(pathlib.Path('.release/cartridge.json').read_text())
-        repo = os.environ.get('CI_REPO') or manifest['source']['release_repo']
-        door = os.environ.get('XENIA_DOOR', 'http://127.0.0.1:3014').rstrip('/')
-        url = door + '/api/v1/xenia/status/' + urllib.parse.quote(manifest['id'], safe='')
-        try:
-            with urllib.request.urlopen(url, timeout=5) as response:
-                status = json.load(response)
-        except urllib.error.HTTPError as error:
-            status = json.load(error)
-        except (urllib.error.URLError, TimeoutError) as error:
-            reason = error.reason if isinstance(error, urllib.error.URLError) else error
-            if isinstance(reason, (TimeoutError, socket.timeout)) or getattr(reason, 'errno', None) == errno.ECONNREFUSED:
-                print(f'Your tab release is ready. On your HomeServer, enter Admin Mode, press +, and choose "Add a tab". Under "Install a custom tab", paste https://git.home.arpa/{repo} into "Git repository link", then select "Install tab".')
-                raise SystemExit(0)
-            raise
-        if 'entry' in status:
-            print('Tab already added; the next update installs this Release')
-            raise SystemExit(0)
-        if status.get('runtime', {}).get('state') != 'entry-absent':
-            raise SystemExit('Status did not identify an absent tab')
-        print(f'Your tab is ready to add. On your HomeServer, enter Admin Mode, press +, and choose "Add a tab". Under "Install a custom tab", paste https://git.home.arpa/{repo} into "Git repository link", then select "Install tab".')
-        PY
-
   - name: github-latest
-    image: rust:1-bookworm
+    image: git.home.arpa/homeserversltd/ci-house:house
     when:
       - repo: HOMESERVERSLTD/cartridge-test
     environment:
@@ -374,3 +380,18 @@ steps:
         except Exception as exc:
             raise SystemExit('GitHub release failed: ' + type(exc).__name__) from None
         PY
+
+  - name: ci-outcome-cartridge-test
+    image: git.home.arpa/homeserversltd/ci-house:house
+    failure: ignore
+    when:
+      - status: [success, failure]
+        event: push
+        branch: main
+    environment:
+      KETHER_URL:
+        from_secret: KETHER_URL
+      FORGEJO_TOKEN:
+        from_secret: FORGEJO_TOKEN
+    commands:
+      - ci-helper outcome --repo HOMESERVERSLTD/cartridge-test
